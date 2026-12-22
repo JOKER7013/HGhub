@@ -465,6 +465,65 @@ fn edge_redirect_target(
 }
 
 /// 业务请求：走边缘信封。
+/// 直连上游业务接口（绕过已停用的统一网关）。
+/// 直连接口用 status = 0 表示成功，与网关信封的 status = 1 不同。
+async fn direct_fallback(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: &Option<Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let url = format!("{base}{path}");
+    let referer = format!("{base}/");
+    let target = network_policy::parse_target(&url)?;
+    let (target, client) = client_for(target.as_str()).await?;
+    let mut req = if method.eq_ignore_ascii_case("POST") {
+        let payload = body.clone().unwrap_or(Value::Null);
+        client.post(target).json(&payload)
+    } else if method.eq_ignore_ascii_case("DELETE") {
+        client.delete(target)
+    } else {
+        client.get(target)
+    };
+    req = req
+        .header("Accept", "application/json")
+        .header("Referer", &referer);
+    if let Some(t) = token {
+        if !t.is_empty() {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+    }
+    let resp = req.send().await.map_err(|e| err_text(&e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| err_text(&e))?;
+    if status == 401 || status == 403 {
+        return Err("401".into());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "HTTP {status}: {}",
+            text.chars().take(160).collect::<String>()
+        ));
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()))?;
+    if let Some(code) = value.get("status").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = value
+                .get("msg")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("接口返回失败");
+            return Err(msg.to_string());
+        }
+        return Ok(value.get("data").cloned().unwrap_or(Value::Null));
+    }
+    Ok(value)
+}
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -500,6 +559,11 @@ pub async fn edge(
     let url = format!("{cur}/api/edge/request");
     let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
+    // 直连优先：上游统一网关 /api/edge/request 已停用（503 接口已停用），
+    // 直连业务接口是当前唯一可用链路；失败再回落到原信封链路。
+    if let Ok(v) = direct_fallback(&cur, method, path, &body, token.as_deref()).await {
+        return Ok(v);
+    }
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
