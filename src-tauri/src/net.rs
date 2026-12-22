@@ -561,8 +561,19 @@ pub async fn edge(
     let token = token.map(|s| s.to_string());
     // 直连优先：上游统一网关 /api/edge/request 已停用（503 接口已停用），
     // 直连业务接口是当前唯一可用链路；失败再回落到原信封链路。
-    if let Ok(v) = direct_fallback(&cur, method, path, &body, token.as_deref()).await {
-        return Ok(v);
+    match direct_fallback(&cur, method, path, &body, token.as_deref()).await {
+        Ok(v) => return Ok(v),
+        Err(e) => {
+            use std::io::Write as _;
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let p = std::path::Path::new(&appdata)
+                    .join("com.hghub.huangguo")
+                    .join("debug.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                    let _ = writeln!(f, "[direct.fail] {method} {path} -> {e}");
+                }
+            }
+        }
     }
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
