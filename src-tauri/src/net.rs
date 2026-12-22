@@ -511,18 +511,23 @@ async fn direct_fallback(
     }
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()))?;
-    if let Some(code) = value.get("status").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = value
-                .get("msg")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("接口返回失败");
-            return Err(msg.to_string());
-        }
-        return Ok(value.get("data").cloned().unwrap_or(Value::Null));
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    let payload = match &data {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    };
+    if value.get("status").and_then(Value::as_i64) == Some(1) || payload {
+        return Ok(data);
     }
-    Ok(value)
+    let msg = value
+        .get("msg")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("接口返回失败");
+    Err(msg.to_string())
 }
 pub async fn edge(
     origin: &str,
