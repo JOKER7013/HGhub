@@ -111,13 +111,20 @@ pub fn set_base(url: &str) -> Result<String, String> {
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// 手动指定代理（排查 / 公司内网用）：`HGHUB_PROXY=http://127.0.0.1:7897`。
-/// 不设时交给 reqwest 的 `system-proxy` 探测（注册表 + 环境变量）。
-fn proxy_override() -> Option<String> {
+/// 内置代理：直接编进客户端，任何设备装上就自动走这个出口。
+const BUILTIN_PROXY: &str = "http://kebai264428:2SVdEHwfpE@108.165.4.132:50101";
+
+/// 代理优先级：环境变量 `HGHUB_PROXY` > 内置代理。
+/// 传 `false` 表示强制直连（代理掉线时回退用）。
+fn proxy_override(use_proxy: bool) -> Option<String> {
+    if !use_proxy {
+        return None;
+    }
     std::env::var("HGHUB_PROXY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| Some(BUILTIN_PROXY.to_string()))
 }
 
 /// 按**当前**系统代理设置新建一个客户端。
@@ -125,7 +132,7 @@ fn proxy_override() -> Option<String> {
 /// 注意：reqwest 的 `system-proxy` 只在构建时读一次注册表 / 环境变量。代理软件被关掉后，
 /// 旧客户端仍会往 `127.0.0.1:7897` 建隧道，症状是满屏 `tunnel error: failed to create
 /// underlying connection`（浏览器却是通的，因为它每次都重读系统代理）。所以这里允许重建。
-fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+fn build_client(host: &str, addrs: &[SocketAddr], use_proxy: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
@@ -138,7 +145,7 @@ fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, Str
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    if let Some(p) = proxy_override() {
+    if let Some(p) = proxy_override(use_proxy) {
         // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
         let proxy = reqwest::Proxy::all(&p).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
         builder = builder.proxy(proxy);
@@ -162,11 +169,19 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
 /// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
 async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+    client_for_with(raw, true).await
+}
+
+/// 与 `client_for` 相同，但可指定是否使用代理；缓存 key 带上开关，避免串用。
+async fn client_for_with(
+    raw: &str,
+    use_proxy: bool,
+) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
-    let key = format!("{strict}:{host}:{port}");
+    let key = format!("{strict}:{use_proxy}:{host}:{port}");
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
@@ -178,7 +193,7 @@ async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), Strin
     } else {
         Vec::new()
     };
-    let http = Arc::new(build_client(host, &addrs)?);
+    let http = Arc::new(build_client(host, &addrs, use_proxy)?);
     let now = Instant::now();
     let mut cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
     // 同时到达的请求可能已完成解析；不延长已有结果的有效期。
@@ -474,10 +489,28 @@ async fn direct_fallback(
     body: &Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
+    // 先走内置代理；代理掉线 / 认证失效时自动回退直连，避免整页空白。
+    match direct_once(base, method, path, body, token, true).await {
+        Ok(v) => Ok(v),
+        Err(first) => match direct_once(base, method, path, body, token, false).await {
+            Ok(v) => Ok(v),
+            Err(_) => Err(first),
+        },
+    }
+}
+
+async fn direct_once(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: &Option<Value>,
+    token: Option<&str>,
+    use_proxy: bool,
+) -> Result<Value, String> {
     let url = format!("{base}{path}");
     let referer = format!("{base}/");
     let target = network_policy::parse_target(&url)?;
-    let (target, client) = client_for(target.as_str()).await?;
+    let (target, client) = client_for_with(target.as_str(), use_proxy).await?;
     let mut req = if method.eq_ignore_ascii_case("POST") {
         let payload = body.clone().unwrap_or(Value::Null);
         client.post(target).json(&payload)
