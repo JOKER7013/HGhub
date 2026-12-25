@@ -111,20 +111,108 @@ pub fn set_base(url: &str) -> Result<String, String> {
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// 内置代理：直接编进客户端，任何设备装上就自动走这个出口。
-const BUILTIN_PROXY: &str = "http://kebai264428:2SVdEHwfpE@108.165.4.132:50101";
+/// 内置代理候选，按顺序探测，第一个能拉通业务接口的胜出。
+///
+/// 手机（尤其虚拟机容器 / 卓易通）对非常规端口常常直接拦掉，
+/// 所以主用 SOCKS5 8443，HTTP 50101 作备选，两者都挂了才走直连。
+struct ProxyCand {
+    scheme: &'static str,
+    host: &'static str,
+    port: u16,
+    user: &'static str,
+    pass: &'static str,
+}
 
-/// 代理优先级：环境变量 `HGHUB_PROXY` > 内置代理。
-/// 传 `false` 表示强制直连（代理掉线时回退用）。
-fn proxy_override(use_proxy: bool) -> Option<String> {
-    if !use_proxy {
-        return None;
-    }
+const PROXY_CANDIDATES: &[ProxyCand] = &[
+    ProxyCand { scheme: "socks5h", host: "103.146.158.174", port: 8443, user: "kebai264428", pass: "2SVdEHwfpE" },
+    ProxyCand { scheme: "http", host: "108.165.4.132", port: 50101, user: "kebai264428", pass: "2SVdEHwfpE" },
+];
+
+/// 探测结果缓存：`None` = 还没探测过；`Some(None)` = 全部不通，走直连。
+static ACTIVE_IDX: Lazy<Mutex<Option<Option<usize>>>> = Lazy::new(|| Mutex::new(None));
+
+fn env_proxy() -> Option<String> {
     std::env::var("HGHUB_PROXY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| Some(BUILTIN_PROXY.to_string()))
+}
+
+/// 把候选转成 reqwest 代理对象。
+///
+/// HTTP 代理**不能**指望 URL 里的 userinfo 自动带认证头，必须显式 `basic_auth`，
+/// 否则代理回 407，表现就是「装了没走代理」。SOCKS5 的账号密码走握手，交给 URL。
+fn to_proxy(c: &ProxyCand) -> Result<reqwest::Proxy, ()> {
+    match c.scheme {
+        "http" | "https" => {
+            let url = format!("{}://{}:{}", c.scheme, c.host, c.port);
+            reqwest::Proxy::all(url)
+                .map(|p| p.basic_auth(c.user, c.pass))
+                .map_err(|_| ())
+        }
+        _ => reqwest::Proxy::all(format!(
+            "{}://{}:{}@{}:{}",
+            c.scheme, c.user, c.pass, c.host, c.port
+        ))
+        .map_err(|_| ()),
+    }
+}
+
+/// 用候选代理真的拉一次业务接口，拉得通才算可用。
+async fn probe_proxy(c: &ProxyCand) -> bool {
+    let Ok(proxy) = to_proxy(c) else { return false };
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(UA)
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let client = client.proxy(proxy);
+    match client
+        .get(format!("{DEFAULT_BASE}/api/videos?page=1&size=1"))
+        .header("Referer", format!("{DEFAULT_BASE}/"))
+        .send()
+        .await
+    {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// 选出可用代理下标；每个进程只探测一次。
+async fn pick_proxy() -> Option<usize> {
+    {
+        let cache = ACTIVE_IDX.lock().ok()?;
+        if let Some(v) = cache.as_ref() {
+            return *v;
+        }
+    }
+    let mut picked = None;
+    for (i, c) in PROXY_CANDIDATES.iter().enumerate() {
+        if probe_proxy(c).await {
+            picked = Some(i);
+            break;
+        }
+    }
+    if let Ok(mut cache) = ACTIVE_IDX.lock() {
+        *cache = Some(picked);
+    }
+    picked
+}
+
+/// 诊断信息里显示的代理标签（不探测，只说明配置）。
+fn proxy_override(use_proxy: bool) -> Option<String> {
+    if !use_proxy {
+        return None;
+    }
+    env_proxy().or_else(|| {
+        PROXY_CANDIDATES
+            .first()
+            .map(|c| format!("{}://{}:{}@{}:{}", c.scheme, c.user, c.pass, c.host, c.port))
+    })
 }
 
 /// 按**当前**系统代理设置新建一个客户端。
@@ -132,7 +220,7 @@ fn proxy_override(use_proxy: bool) -> Option<String> {
 /// 注意：reqwest 的 `system-proxy` 只在构建时读一次注册表 / 环境变量。代理软件被关掉后，
 /// 旧客户端仍会往 `127.0.0.1:7897` 建隧道，症状是满屏 `tunnel error: failed to create
 /// underlying connection`（浏览器却是通的，因为它每次都重读系统代理）。所以这里允许重建。
-fn build_client(host: &str, addrs: &[SocketAddr], use_proxy: bool) -> Result<reqwest::Client, String> {
+fn build_client(host: &str, addrs: &[SocketAddr], proxy_idx: Option<usize>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
@@ -145,10 +233,17 @@ fn build_client(host: &str, addrs: &[SocketAddr], use_proxy: bool) -> Result<req
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    if let Some(p) = proxy_override(use_proxy) {
+    // 优先级：环境变量 HGHUB_PROXY > 探测通过的内置候选 > 不带代理。
+    if let Some(raw) = env_proxy() {
         // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
-        let proxy = reqwest::Proxy::all(&p).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
+        let proxy = reqwest::Proxy::all(&raw).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
         builder = builder.proxy(proxy);
+    } else if let Some(idx) = proxy_idx {
+        if let Some(c) = PROXY_CANDIDATES.get(idx) {
+            if let Ok(proxy) = to_proxy(c) {
+                builder = builder.proxy(proxy);
+            }
+        }
     }
     builder
         .build()
@@ -178,10 +273,16 @@ async fn client_for_with(
     use_proxy: bool,
 ) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
+    // 设了环境变量就用它，不再探测；否则探一次内置候选，探测结果全进程复用。
+    let proxy_idx = if use_proxy && env_proxy().is_none() {
+        pick_proxy().await
+    } else {
+        None
+    };
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
-    let key = format!("{strict}:{use_proxy}:{host}:{port}");
+    let key = format!("{strict}:{proxy_idx:?}:{host}:{port}");
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
@@ -193,7 +294,7 @@ async fn client_for_with(
     } else {
         Vec::new()
     };
-    let http = Arc::new(build_client(host, &addrs, use_proxy)?);
+    let http = Arc::new(build_client(host, &addrs, proxy_idx)?);
     let now = Instant::now();
     let mut cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
     // 同时到达的请求可能已完成解析；不延长已有结果的有效期。
