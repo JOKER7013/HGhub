@@ -143,19 +143,13 @@ fn env_proxy() -> Option<String> {
 /// HTTP 代理**不能**指望 URL 里的 userinfo 自动带认证头，必须显式 `basic_auth`，
 /// 否则代理回 407，表现就是「装了没走代理」。SOCKS5 的账号密码走握手，交给 URL。
 fn to_proxy(c: &ProxyCand) -> Result<reqwest::Proxy, ()> {
-    match c.scheme {
-        "http" | "https" => {
-            let url = format!("{}://{}:{}", c.scheme, c.host, c.port);
-            reqwest::Proxy::all(url)
-                .map(|p| p.basic_auth(c.user, c.pass))
-                .map_err(|_| ())
-        }
-        _ => reqwest::Proxy::all(format!(
-            "{}://{}:{}@{}:{}",
-            c.scheme, c.user, c.pass, c.host, c.port
-        ))
-        .map_err(|_| ()),
-    }
+    let url = match c.scheme {
+        "http" | "https" => format!("{}://{}:{}", c.scheme, c.host, c.port),
+        _ => format!("{}://{}:{}@{}:{}", c.scheme, c.user, c.pass, c.host, c.port),
+    };
+    reqwest::Proxy::all(url)
+        .map(|p| p.basic_auth(c.user, Some(c.pass)))
+        .map_err(|_| ())
 }
 
 /// 用候选代理真的拉一次业务接口，拉得通才算可用。
@@ -166,11 +160,11 @@ async fn probe_proxy(c: &ProxyCand) -> bool {
         .timeout(Duration::from_secs(8))
         .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::none())
+        .proxy(proxy)
         .build()
     else {
         return false;
     };
-    let client = client.proxy(proxy);
     match client
         .get(format!("{DEFAULT_BASE}/api/videos?page=1&size=1"))
         .header("Referer", format!("{DEFAULT_BASE}/"))
