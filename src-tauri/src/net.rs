@@ -148,7 +148,7 @@ fn to_proxy(c: &ProxyCand) -> Result<reqwest::Proxy, ()> {
         _ => format!("{}://{}:{}@{}:{}", c.scheme, c.user, c.pass, c.host, c.port),
     };
     reqwest::Proxy::all(url)
-        .map(|p| p.basic_auth(c.user, Some(c.pass)))
+        .map(|p| p.basic_auth(c.user, c.pass))
         .map_err(|_| ())
 }
 
