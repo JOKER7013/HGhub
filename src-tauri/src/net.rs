@@ -128,6 +128,113 @@ const PROXY_CANDIDATES: &[ProxyCand] = &[
     ProxyCand { scheme: "http", host: "108.165.4.132", port: 50101, user: "kebai264428", pass: "2SVdEHwfpE" },
 ];
 
+/// 用户在设置里粘贴的代理（Telegram 那种链接），运行时生效，优先级最高。
+#[derive(Clone)]
+pub struct UserProxy {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+}
+
+static USER_PROXY: Lazy<Mutex<Option<UserProxy>>> = Lazy::new(|| Mutex::new(None));
+
+fn pct_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .to_string()
+}
+
+/// 支持三种写法：
+///   1. `socks?server=1.2.3.4&port=8443&user=名字&pass=密码`（Telegram 分享链接的写法）
+///   2. `socks5h://用户:密码@1.2.3.4:8443` / `http://用户:密码@1.2.3.4:50101`
+///   3. `1.2.3.4:8443`（默认按 HTTP 代理）
+pub fn parse_proxy(raw: &str) -> Option<UserProxy> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((head, query)) = s.split_once('?') {
+        if !head.contains("://") {
+            let scheme = match head.to_ascii_lowercase().as_str() {
+                "socks" | "socks5" | "socks5h" => "socks5h",
+                "http" | "https" => "http",
+                _ => return None,
+            };
+            let mut server = None;
+            let mut port = None;
+            let mut user = None;
+            let mut pass = None;
+            for kv in query.split('&') {
+                let Some((k, v)) = kv.split_once('=') else { continue };
+                let v = pct_decode(v);
+                match k.to_ascii_lowercase().as_str() {
+                    "server" | "host" => server = Some(v),
+                    "port" => port = v.parse::<u16>().ok(),
+                    "user" | "username" => user = Some(v),
+                    "pass" | "password" => pass = Some(v),
+                    _ => {}
+                }
+            }
+            return Some(UserProxy { scheme: scheme.to_string(), host: server?, port: port?, user, pass });
+        }
+    }
+    let normalized = if s.contains("://") { s.to_string() } else { format!("http://{s}") };
+    let u = url::Url::parse(&normalized).ok()?;
+    let scheme = match u.scheme() {
+        "socks5" | "socks5h" | "socks" => "socks5h",
+        "http" | "https" => "http",
+        _ => return None,
+    };
+    let host = u.host_str()?.to_string();
+    let port = u.port()?;
+    let user = if u.username().is_empty() { None } else { Some(pct_decode(u.username())) };
+    let pass = u.password().map(pct_decode);
+    Some(UserProxy { scheme: scheme.to_string(), host, port, user, pass })
+}
+
+/// 用户代理转 reqwest 代理对象：HTTP 显式带认证头，SOCKS5 账号密码走握手。
+fn user_to_proxy(p: &UserProxy) -> Option<reqwest::Proxy> {
+    let base = match p.scheme.as_str() {
+        "http" => format!("http://{}:{}", p.host, p.port),
+        _ => match (p.user.as_deref(), p.pass.as_deref()) {
+            (Some(u), Some(w)) => format!("socks5h://{}:{}@{}:{}", u, w, p.host, p.port),
+            _ => format!("socks5h://{}:{}", p.host, p.port),
+        },
+    };
+    let mut proxy = reqwest::Proxy::all(base).ok()?;
+    if let (Some(u), Some(w)) = (p.user.as_deref(), p.pass.as_deref()) {
+        proxy = proxy.basic_auth(u, w);
+    }
+    Some(proxy)
+}
+
+pub fn user_proxy() -> Option<UserProxy> {
+    USER_PROXY.lock().ok().and_then(|g| g.clone())
+}
+
+/// 设置 / 清除用户代理；清空客户端与探测缓存，立刻生效。
+pub fn set_user_proxy(raw: Option<&str>) -> Result<Option<UserProxy>, String> {
+    let parsed = match raw {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(parse_proxy(s).ok_or_else(|| {
+            "代理格式认不出。可粘贴：socks?server=1.2.3.4&port=8443&user=名字&pass=密码".to_string()
+        })?),
+    };
+    if let Ok(mut g) = USER_PROXY.lock() {
+        *g = parsed.clone();
+    }
+    if let Ok(mut c) = CLIENTS.lock() {
+        c.clear();
+    }
+    if let Ok(mut a) = ACTIVE_IDX.lock() {
+        *a = Some(None);
+    }
+    Ok(parsed)
+}
+
 /// 探测结果缓存：`None` = 还没探测过；`Some(None)` = 全部不通，走直连。
 static ACTIVE_IDX: Lazy<Mutex<Option<Option<usize>>>> = Lazy::new(|| Mutex::new(None));
 
@@ -228,7 +335,11 @@ fn build_client(host: &str, addrs: &[SocketAddr], proxy_idx: Option<usize>) -> R
         builder = builder.resolve_to_addrs(host, addrs);
     }
     // 优先级：环境变量 HGHUB_PROXY > 探测通过的内置候选 > 不带代理。
-    if let Some(raw) = env_proxy() {
+    if let Some(up) = user_proxy() {
+        if let Some(proxy) = user_to_proxy(&up) {
+            builder = builder.proxy(proxy);
+        }
+    } else if let Some(raw) = env_proxy() {
         // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
         let proxy = reqwest::Proxy::all(&raw).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
         builder = builder.proxy(proxy);
@@ -268,7 +379,7 @@ async fn client_for_with(
 ) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     // 设了环境变量就用它，不再探测；否则探一次内置候选，探测结果全进程复用。
-    let proxy_idx = if use_proxy && env_proxy().is_none() {
+    let proxy_idx = if use_proxy && user_proxy().is_none() && env_proxy().is_none() {
         pick_proxy().await
     } else {
         None

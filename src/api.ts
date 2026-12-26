@@ -107,6 +107,8 @@ export const api = {
   follow: (uid: number, on: boolean) => call<unknown>("api_follow", { uid, on }),
 
   /* 线路（数据源）：固定线路写死在 Rust 侧，镜像线路按需从地址发布页拉取 */
+  proxyState: () => invoke<string | null>("proxy_state"),
+  proxySet: (raw: string | null) => call<string | null>("proxy_set", { raw }),
   lineState: () => call<LineState>("line_state"),
   lineSet: (url: string) => call<string>("line_set", { url }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),

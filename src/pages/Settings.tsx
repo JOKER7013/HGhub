@@ -19,12 +19,34 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const [proxyInput, setProxyInput] = useState("");
+  const [proxyEff, setProxyEff] = useState<string | null>(null);
+  const [proxyMsg, setProxyMsg] = useState("");
 
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
   };
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
+  useEffect(() => {
+    try { setProxyInput(localStorage.getItem("hghub_proxy") || ""); } catch {}
+    api.proxyState().then((s) => setProxyEff(s)).catch(() => {});
+  }, []);
+
+  /* 保存 / 清除代理：粘贴即用，立即重建网络客户端 */
+  const saveProxy = async (value?: string) => {
+    const v = (value ?? proxyInput).trim();
+    try {
+      const eff = await api.proxySet(v || null);
+      try { if (v) localStorage.setItem("hghub_proxy", v); else localStorage.removeItem("hghub_proxy"); } catch {}
+      setProxyEff(eff);
+      setProxyMsg(eff ? `已启用 ${eff}` : "已清除，回到内置线路");
+      toast(eff ? "代理已启用" : "代理已清除", "ok");
+    } catch (e) {
+      setProxyMsg((e as Error).message || "保存失败");
+    }
+  };
 
   const checkUpdate = async () => {
     setChecking(true);
@@ -107,6 +129,35 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           </Section>
 
           <Section title="网络">
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBoltF size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">代理</div>
+                  <div className="text-[10.5px] text-mut truncate">{proxyEff ? `已启用 ${proxyEff}` : "未启用（走内置线路）"}</div>
+                </div>
+                <button onClick={() => { setProxyMsg(""); setProxyOpen((v) => !v); }} className="text-[11px] text-primary px-2 py-1 pressable">{proxyOpen ? "收起" : "设置"}</button>
+              </div>
+              {proxyOpen && (
+                <div className="mt-2">
+                  <input
+                    value={proxyInput}
+                    onChange={(e) => setProxyInput(e.target.value)}
+                    spellCheck={false}
+                    placeholder="socks?server=1.2.3.4&port=8443&user=名字&pass=密码"
+                    className="w-full px-3 py-2 rounded-(--r-sm) bg-s3 text-[11.5px] text-on outline-none"
+                  />
+                  <div className="text-[10px] text-mut mt-1 leading-relaxed">
+                    直接粘贴 Telegram 那种 socks?server=…&amp;port=…&amp;user=…&amp;pass=… 即可；也认 socks5h://用户:密码@IP:端口 和 http://用户:密码@IP:端口
+                  </div>
+                  {proxyMsg && <div className="text-[10.5px] text-primary mt-1 break-all">{proxyMsg}</div>}
+                  <div className="flex gap-2 mt-2">
+                    <button onClick={() => void saveProxy()} className="px-3 py-1.5 rounded-(--r-ctl) bg-pc text-on-pc text-[11px] pressable">保存并启用</button>
+                    <button onClick={() => { setProxyInput(""); void saveProxy(""); }} className="px-3 py-1.5 rounded-(--r-ctl) bg-s3 text-on text-[11px] pressable">清除</button>
+                  </div>
+                </div>
+              )}
+            </div>
             <button onClick={() => setLineOpen(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBoltF size={16} /></span>
               <div className="flex-1 min-w-0">

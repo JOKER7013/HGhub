@@ -9,6 +9,12 @@ import { initPlaybackLog, installPlaybackPageEvents } from "./playbackDiagnostic
 installPlaybackPageEvents();
 void initPlaybackLog();
 
+/* 启动时恢复用户保存的代理（设置页里粘贴的链接） */
+try {
+  const savedProxy = localStorage.getItem("hghub_proxy");
+  if (savedProxy) invoke("proxy_set", { raw: savedProxy }).catch(() => {});
+} catch {}
+
 /* 运行期错误统一落到 debug.log，便于自查 */
 function report(kind: string, msg: string) {
   invoke("debug_log", { msg: `[${kind}] ${msg}` }).catch(() => {});

@@ -702,3 +702,16 @@ mod tests {
         assert!(!is_newer("", "1.0.1"));
     }
 }
+
+/// 当前生效的用户代理（脱敏后的 scheme://host:port，供设置页显示）
+#[tauri::command]
+pub fn proxy_state() -> Option<String> {
+    crate::net::user_proxy().map(|p| format!("{}://{}:{}", p.scheme, p.host, p.port))
+}
+
+/// 设置 / 清除用户代理。传 None 或空串表示清除，回到内置线路。
+#[tauri::command]
+pub fn proxy_set(raw: Option<String>) -> Result<Option<String>, String> {
+    let picked = crate::net::set_user_proxy(raw.as_deref())?;
+    Ok(picked.map(|p| format!("{}://{}:{}", p.scheme, p.host, p.port)))
+}
