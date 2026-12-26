@@ -562,8 +562,11 @@ html.theme-light .article-body { color: rgba(20,24,30,.82); }
    —— 只做「不改变结构」的兜底：禁止横向溢出、安全区变量兜底、
       横屏矮屏时压缩纵向留白。整页缩放交给设置页「画面缩放」（zoom）。
    =================================================================== */
-html, body { overscroll-behavior: none; }
+html, body { overscroll-behavior: none; background: #000; }
 body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overflow-x: hidden; }
+#root { min-height: 100vh; min-height: 100dvh; background: var(--p-canvas); }
+/* 兜住 WebView 默认白底：安卓首帧/键盘弹出/底部安全区都可能露出 1–2px 白边 */
+html, body, #root { height: 100%; }
 :root { --sat: 0px; --sab: 0px; --ui-scale: 1; }
 
 /* 横屏矮视口（如 1320 高、逻辑高度约 400–500dp）：压缩导航与留白，避免内容被裁 */

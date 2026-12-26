@@ -191,19 +191,113 @@ fn sort_ipv6_first(addrs: &mut [SocketAddr]) {
     addrs.sort_unstable_by_key(|addr| (addr.is_ipv4(), *addr));
 }
 
+/// FakeIP 段（Clash TUN 关闭后不可路由），出现即视为「系统解析不可信」。
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// DoH 兜底：运营商 DNS 被污染 / 劫持 / 直接失败时，用 Cloudflare 与 AliDNS 的
+/// DoH 接口取真实 A 记录。只在系统解析失败或拿到 FakeIP 时触发，整体不超过 7 秒。
+async fn doh_lookup(host: &str, port: u16) -> Vec<SocketAddr> {
+    const ENDPOINTS: [&str; 3] = [
+        "https://1.1.1.1/dns-query",
+        "https://dns.alidns.com/resolve",
+        "https://223.5.5.5/resolve",
+    ];
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .user_agent("HGhub-doh/1.0")
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for ep in ENDPOINTS {
+        let url = format!("{ep}?name={host}&type=A");
+        let Ok(resp) = client
+            .get(&url)
+            .header("accept", "application/dns-json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(v) = resp.json::<Value>().await else { continue };
+        if let Some(ans) = v.get("Answer").and_then(|a| a.as_array()) {
+            for it in ans {
+                if it.get("type").and_then(|t| t.as_u64()) != Some(1) {
+                    continue;
+                }
+                if let Some(ip) = it
+                    .get("data")
+                    .and_then(|d| d.as_str())
+                    .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+                {
+                    out.push(SocketAddr::new(IpAddr::V4(ip), port));
+                }
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// 最终兜底：上游站点在 CloudFront 上的已知地址。
+/// 系统 DNS 被污染、DoH 也被拦时（例如只放通部分出口），用这些地址仍能建立 TLS。
+const SITE_FALLBACK_IPS: [&str; 4] = ["65.9.168.10", "65.9.168.54", "65.9.168.99", "65.9.168.115"];
+
+fn static_fallback(host: &str, port: u16) -> Vec<SocketAddr> {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "huangguoai.com" || h.ends_with(".huangguoai.com") {
+        return SITE_FALLBACK_IPS
+            .iter()
+            .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+            .collect();
+    }
+    Vec::new()
+}
+
 pub async fn resolve_target(url: &Url, strict: bool) -> Result<Vec<SocketAddr>, String> {
     let port = url.port_or_known_default().ok_or("目标端口无效")?;
     let mut addrs = match url.host().ok_or("目标缺少主机名")? {
         Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
         Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-        Host::Domain(host) => tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| "DNS 解析超时")?
-        .map_err(|_| "DNS 解析失败")?
-        .collect(),
+        Host::Domain(host) => {
+            let looked = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await;
+            let mut v: Vec<SocketAddr> = match looked {
+                Ok(Ok(iter)) => iter.collect(),
+                _ => Vec::new(),
+            };
+            // 系统 DNS 失败、或被污染成 FakeIP：改走 DoH 再解析一次
+            if v.is_empty() || v.iter().all(|a| is_fake_ip(a.ip())) {
+                let doh = doh_lookup(host, port).await;
+                if !doh.is_empty() {
+                    v = doh;
+                }
+            }
+            if v.is_empty() {
+                v = static_fallback(host, port);
+            }
+            if v.is_empty() {
+                return Err("DNS 解析失败（系统 DNS、DoH 与静态兜底均未取到地址）".into());
+            }
+            v
+        }
     };
     sort_ipv6_first(&mut addrs);
     addrs.dedup();
