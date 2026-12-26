@@ -283,15 +283,26 @@ pub async fn resolve_target(url: &Url, strict: bool) -> Result<Vec<SocketAddr>, 
                 Ok(Ok(iter)) => iter.collect(),
                 _ => Vec::new(),
             };
-            // 系统 DNS 失败、或被污染成 FakeIP：改走 DoH 再解析一次
-            if v.is_empty() || v.iter().all(|a| is_fake_ip(a.ip())) {
+            // 系统 DNS 给的结果不可信：空、FakeIP，或严格模式下含内网/回环/保留地址
+            // （被运营商或家长控制劫持到 0.0.0.0 / 127.0.0.1 / 10.x 时最常见）→ 改走 DoH。
+            let suspicious = v.is_empty()
+                || v.iter().all(|a| is_fake_ip(a.ip()))
+                || (strict && v.iter().any(|a| !allowed_ip(a.ip())));
+            if suspicious {
                 let doh = doh_lookup(host, port).await;
                 if !doh.is_empty() {
                     v = doh;
                 }
             }
-            if v.is_empty() {
-                v = static_fallback(host, port);
+            // DoH 也不可用，或结果依旧不可用时，用站点已知真实地址兜底
+            let still_bad = v.is_empty()
+                || v.iter().all(|a| is_fake_ip(a.ip()))
+                || (strict && v.iter().any(|a| !allowed_ip(a.ip())));
+            if still_bad {
+                let fb = static_fallback(host, port);
+                if !fb.is_empty() {
+                    v = fb;
+                }
             }
             if v.is_empty() {
                 return Err("DNS 解析失败（系统 DNS、DoH 与静态兜底均未取到地址）".into());
