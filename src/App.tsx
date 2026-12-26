@@ -10,7 +10,6 @@ import Profile from "./pages/Profile";
 import SettingsPage from "./pages/Settings";
 import Feed from "./components/Feed";
 import { PostsPage, PostDetail } from "./pages/Posts";
-import LoginModal from "./components/LoginModal";
 import { ToastHost } from "./components/ui";
 import { DesktopRail, DesktopTitleBar } from "./components/DesktopChrome";
 import ResizeHandles from "./components/ResizeHandles";
@@ -275,13 +274,28 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, []);
 
+  /* —— 显示缩放（手机屏幕适配）——
+     本机屏幕差异大（如 2232×1320 阔直板），统一在这里按用户选择缩放整页，
+     不再依赖固定像素宽高；设置页改动后派发 hghub:uiscale 立即重排。 */
+  useEffect(() => {
+    const apply = () => {
+      let v = 1;
+      try {
+        const raw = Number(localStorage.getItem("hghub_uiscale") || "1");
+        if (raw >= 0.7 && raw <= 1.4) v = raw;
+      } catch {}
+      document.documentElement.style.zoom = String(v);
+      document.documentElement.style.setProperty("--ui-scale", String(v));
+    };
+    apply();
+    window.addEventListener("hghub:uiscale", apply);
+    return () => window.removeEventListener("hghub:uiscale", apply);
+  }, []);
+
   return (
     <>
       {isMobile ? <MobileShell /> : <DesktopShell />}
-      <LoginModal />
       <ToastHost />
-      {/* 登录遮罩键盘处理占位 */}
-      {loginOpen && <div className="hidden" onClick={() => setLoginOpen(false)} />}
     </>
   );
 }

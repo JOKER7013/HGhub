@@ -556,3 +556,23 @@ html.theme-light .article-body { color: rgba(20,24,30,.82); }
 .hg-tabbar button:focus-visible,
 .hg-player-ui button:focus,
 .hg-player-ui button:focus-visible { outline: none; }
+
+/* ===================================================================
+   手机屏幕自适配（含 2232×1320 这类阔直板 / 高分屏）
+   —— 只做「不改变结构」的兜底：禁止横向溢出、安全区变量兜底、
+      横屏矮屏时压缩纵向留白。整页缩放交给设置页「画面缩放」（zoom）。
+   =================================================================== */
+html, body { overscroll-behavior: none; }
+body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overflow-x: hidden; }
+:root { --sat: 0px; --sab: 0px; --ui-scale: 1; }
+
+/* 横屏矮视口（如 1320 高、逻辑高度约 400–500dp）：压缩导航与留白，避免内容被裁 */
+@media (orientation: landscape) and (max-height: 560px) {
+  :root { --nav-h: 44px; }
+  .hg-tabbar { height: 34px; }
+}
+
+/* 窄竖屏（逻辑宽度 < 400dp）：图标与间距略微收紧，防止文字挤成两行 */
+@media (max-width: 399px) {
+  .hg-tabbar button { padding-inline: 0; }
+}

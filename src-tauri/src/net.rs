@@ -111,10 +111,10 @@ pub fn set_base(url: &str) -> Result<String, String> {
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// 内置代理候选，按顺序探测，第一个能拉通业务接口的胜出。
+/// 内置代理候选：本版本已按要求**取消内置代理**，列表留空，一律走直连。
 ///
-/// 手机（尤其虚拟机容器 / 卓易通）对非常规端口常常直接拦掉，
-/// 所以主用 SOCKS5 8443，HTTP 50101 作备选，两者都挂了才走直连。
+/// 结构体与探测函数保留，方便以后需要时只改这一处列表即可恢复；
+/// 直连时上层（Tetris / 播放器）交给系统 VPN 或设置页手动粘贴的代理处理。
 struct ProxyCand {
     scheme: &'static str,
     host: &'static str,
@@ -123,10 +123,7 @@ struct ProxyCand {
     pass: &'static str,
 }
 
-const PROXY_CANDIDATES: &[ProxyCand] = &[
-    ProxyCand { scheme: "socks5h", host: "103.146.158.174", port: 8443, user: "kebai264428", pass: "2SVdEHwfpE" },
-    ProxyCand { scheme: "http", host: "108.165.4.132", port: 50101, user: "kebai264428", pass: "2SVdEHwfpE" },
-];
+const PROXY_CANDIDATES: &[ProxyCand] = &[];
 
 /// 用户在设置里粘贴的代理（Telegram 那种链接），运行时生效，优先级最高。
 #[derive(Clone)]

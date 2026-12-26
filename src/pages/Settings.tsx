@@ -24,6 +24,19 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [proxyEff, setProxyEff] = useState<string | null>(null);
   const [proxyMsg, setProxyMsg] = useState("");
 
+  /* 画面缩放：手机屏幕尺寸差异大（如 2232×1320 阔直板），按档位整体缩放，存本机 */
+  const [uiScale, setUiScale] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("hghub_uiscale") || "1");
+      return v >= 0.7 && v <= 1.4 ? v : 1;
+    } catch { return 1; }
+  });
+  const applyUiScale = (v: number) => {
+    setUiScale(v);
+    try { localStorage.setItem("hghub_uiscale", String(v)); } catch {}
+    window.dispatchEvent(new Event("hghub:uiscale"));
+  };
+
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
   };
@@ -99,6 +112,31 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             </div>
           </Section>
 
+          <Section title="显示">
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ISettings size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">画面缩放</div>
+                  <div className="text-[10.5px] text-mut">字太小就调大，内容出框就调小；按你的屏幕选一档即可</div>
+                </div>
+                <span className="text-[11.5px] text-primary tabular-nums">{Math.round(uiScale * 100)}%</span>
+              </div>
+              <div className="flex gap-2 mt-2.5">
+                {[0.85, 0.9, 1, 1.1, 1.15].map((v) => {
+                  const on = Math.abs(uiScale - v) < 0.001;
+                  return (
+                    <button key={v} onClick={() => applyUiScale(v)}
+                      className={`flex-1 h-8 rounded-(--r-ctl) text-[11.5px] font-semibold pressable ${on ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                      style={on ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>
+                      {Math.round(v * 100)}%
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </Section>
+
           <Section title="播放">
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IVolMute size={16} /></span>
@@ -134,7 +172,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBoltF size={16} /></span>
                 <div className="flex-1 min-w-0">
                   <div className="text-[12.5px] text-on">代理</div>
-                  <div className="text-[10.5px] text-mut truncate">{proxyEff ? `已启用 ${proxyEff}` : "未启用（走内置线路）"}</div>
+                  <div className="text-[10.5px] text-mut truncate">{proxyEff ? `已启用 ${proxyEff}` : "未启用（直连，或由系统 VPN / NekoBox 接管）"}</div>
                 </div>
                 <button onClick={() => { setProxyMsg(""); setProxyOpen((v) => !v); }} className="text-[11px] text-primary px-2 py-1 pressable">{proxyOpen ? "收起" : "设置"}</button>
               </div>
